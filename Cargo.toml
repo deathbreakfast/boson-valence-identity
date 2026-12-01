@@ -25,7 +25,7 @@ missing_panics_doc = "allow"
 return_self_not_must_use = "allow"
 
 [dependencies]
-boson-core = { git = "https://github.com/unified-field-dev/boson", branch = "main" }
+boson-core = { git = "https://github.com/deathbreakfast/boson", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 valence = { package = "uf-valence", git = "https://github.com/unified-field-dev/valence", branch = "main", default-features = false, features = ["mem"] }
