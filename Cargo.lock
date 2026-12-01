@@ -65,7 +65,7 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 [[package]]
 name = "boson-core"
 version = "0.1.4"
-source = "git+https://github.com/unified-field-dev/boson?branch=main#3af2ba3ba83b7369cd87f8aa4a8926bcdc009c90"
+source = "git+https://github.com/deathbreakfast/boson?branch=main#a33198be8f688bc677981474a531122ec8b72448"
 dependencies = [
  "async-trait",
  "chrono",

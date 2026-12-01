@@ -15,6 +15,9 @@
 //!   [`Valence`] staged for that dispatch (process map keyed by invoke id — async-safe).
 //! - **Direct construction** — [`ValenceExecutionContextFactory::build_valence`] builds a
 //!   [`Valence`] straight from actor JSON, for callers that don't go through Boson dispatch.
+//! - **Dispatch guard** — [`ValenceExecutionContextFactory::with_dispatch_guard`] re-checks Run
+//!   on the job's task type as the job's stored actor each time a job starts, and ends the job as
+//!   [`BosonError::Refused`] when access was removed after it was queued.
 //!
 //! ## Security
 //!
@@ -22,6 +25,10 @@
 //! [`RejectExternalSystemActor`] on the [`ValenceFactory`] (see
 //! [`router_config_reject_external_system`]). Internal workers that legitimately mint
 //! [`valence::Actor::System`] should set [`valence::ActorTrust::Internal`] on the factory config.
+//!
+//! The dispatch guard skips System actors: code-declared schedules start as System, and the
+//! external trust path above already rejects System actor JSON from clients, so a client can't
+//! claim System to skip the check.
 //!
 //! # Concern → API
 //!
@@ -31,6 +38,7 @@
 //! | Recover `Valence` inside a `#[boson::task]` handler | [`valence_from_context`] |
 //! | Build `Valence` directly from actor JSON | [`ValenceExecutionContextFactory::build_valence`] |
 //! | Default external-safe router config | [`router_config_reject_external_system`] |
+//! | Re-check Run on the task type when a job starts | [`DispatchGuard`], [`ValenceExecutionContextFactory::with_dispatch_guard`] |
 //!
 //! Runnable deep dive: `cargo run -p boson-valence-identity --example wire_factory`
 //!
@@ -68,7 +76,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use boson_core::{BosonError, ExecutionContext, ExecutionContextFactory, IdentityError};
+use boson_core::{BosonError, ExecutionContext, ExecutionContextFactory, IdentityError, Job};
 use serde_json::Value;
 use valence::{RejectExternalSystemActor, RouterValenceFactoryConfig, Valence, ValenceFactory};
 
@@ -146,10 +154,46 @@ fn take_staged(invoke_id: u64) -> Result<Valence, BosonError> {
 /// Type alias for [`Valence`] when a handler parameter is typed as `ExecutionContext`.
 pub type ExecutionContextAlias = Valence;
 
+/// Host-supplied check that a job's stored actor may still Run its task type.
+///
+/// [`ValenceExecutionContextFactory`] calls it from
+/// [`ExecutionContextFactory::build_for_job`] each time a job starts, with the [`Valence`]
+/// built for the job's stored actor. It is not called for [`valence::Actor::System`] actors.
+///
+/// The trait is synchronous because `build_for_job` is. A host whose permission check is async
+/// bridges it inside its implementation.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// use boson_core::BosonError;
+/// use boson_valence_identity::DispatchGuard;
+/// use valence::Valence;
+///
+/// struct AllowListed(Vec<String>);
+///
+/// impl DispatchGuard for AllowListed {
+///     fn may_run(&self, _valence: &Valence, task_type: &str) -> Result<bool, BosonError> {
+///         Ok(self.0.iter().any(|t| t == task_type))
+///     }
+/// }
+/// ```
+pub trait DispatchGuard: Send + Sync {
+    /// Whether the actor behind `valence` may Run `task_type`.
+    ///
+    /// # Errors
+    ///
+    /// Return a [`BosonError`] when the check itself can't run (for example the permission
+    /// store is down). It is passed through unchanged, so an [`BosonError::Internal`] goes
+    /// through the task's retry policy. Return `Ok(false)` to refuse the job.
+    fn may_run(&self, valence: &Valence, task_type: &str) -> Result<bool, BosonError>;
+}
+
 /// Wraps a [`ValenceFactory`] as an [`ExecutionContextFactory`].
 #[derive(Clone)]
 pub struct ValenceExecutionContextFactory {
     inner: Arc<dyn ValenceFactory>,
+    dispatch_guard: Option<Arc<dyn DispatchGuard>>,
 }
 
 impl ValenceExecutionContextFactory {
@@ -166,7 +210,31 @@ impl ValenceExecutionContextFactory {
     /// let factory = ValenceExecutionContextFactory::new(valence_factory);
     /// ```
     pub fn new(inner: Arc<dyn ValenceFactory>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            dispatch_guard: None,
+        }
+    }
+
+    /// Re-check Run on the task type with `guard` each time a job starts.
+    ///
+    /// [`ExecutionContextFactory::build_for_job`] then returns
+    /// [`BosonError::Refused`] with action `Run` and the job's task type when `guard` says no,
+    /// and the worker ends the job without a retry. System actors are not checked.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// use std::sync::Arc;
+    /// use boson_valence_identity::ValenceExecutionContextFactory;
+    ///
+    /// let factory = ValenceExecutionContextFactory::new(valence_factory)
+    ///     .with_dispatch_guard(Arc::new(host_guard));
+    /// ```
+    #[must_use]
+    pub fn with_dispatch_guard(mut self, guard: Arc<dyn DispatchGuard>) -> Self {
+        self.dispatch_guard = Some(guard);
+        self
     }
 
     /// Build a [`Valence`] for task dispatch.
@@ -216,20 +284,39 @@ impl ExecutionContext for ValenceContext {
     }
 }
 
+fn stage_context(valence: Valence, actor_json: &Value) -> Box<dyn ExecutionContext> {
+    let invoke_id = NEXT_INVOKE_ID.fetch_add(1, Ordering::Relaxed);
+    staged_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(invoke_id, valence);
+    let actor_label = serde_json::to_string(actor_json).unwrap_or_else(|_| "actor".into());
+    let label = format!("invoke:{invoke_id}|{actor_label}");
+    Box::new(ValenceContext {
+        label,
+        actor_json: actor_json.clone(),
+    })
+}
+
 impl ExecutionContextFactory for ValenceExecutionContextFactory {
     fn build(&self, actor_json: &Value) -> Result<Box<dyn ExecutionContext>, IdentityError> {
         let valence = self.build_valence(actor_json)?;
-        let invoke_id = NEXT_INVOKE_ID.fetch_add(1, Ordering::Relaxed);
-        staged_map()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(invoke_id, valence);
-        let actor_label = serde_json::to_string(actor_json).unwrap_or_else(|_| "actor".into());
-        let label = format!("invoke:{invoke_id}|{actor_label}");
-        Ok(Box::new(ValenceContext {
-            label,
-            actor_json: actor_json.clone(),
-        }))
+        Ok(stage_context(valence, actor_json))
+    }
+
+    fn build_for_job(&self, job: &Job) -> Result<Box<dyn ExecutionContext>, BosonError> {
+        let valence = self
+            .build_valence(&job.actor_json)
+            .map_err(|e| BosonError::internal_source("execution context build failed", e))?;
+        if let Some(guard) = &self.dispatch_guard {
+            if !valence.actor().is_system() && !guard.may_run(&valence, &job.task_name)? {
+                return Err(BosonError::Refused {
+                    action: "Run".into(),
+                    resource: job.task_name.clone(),
+                });
+            }
+        }
+        Ok(stage_context(valence, &job.actor_json))
     }
 }
 
@@ -353,6 +440,126 @@ mod tests {
             Err(IdentityError::InvalidActor(msg)) => {
                 assert!(msg.contains("factory build failed"));
             }
+        }
+    }
+
+    struct StubGuard {
+        allow: bool,
+        called: std::sync::atomic::AtomicBool,
+    }
+
+    impl StubGuard {
+        fn arc(allow: bool) -> Arc<Self> {
+            Arc::new(Self {
+                allow,
+                called: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl DispatchGuard for StubGuard {
+        fn may_run(&self, _valence: &Valence, _task_type: &str) -> Result<bool, BosonError> {
+            self.called.store(true, Ordering::SeqCst);
+            Ok(self.allow)
+        }
+    }
+
+    struct ErrGuard;
+
+    impl DispatchGuard for ErrGuard {
+        fn may_run(&self, _valence: &Valence, _task_type: &str) -> Result<bool, BosonError> {
+            Err(BosonError::internal("permission store down"))
+        }
+    }
+
+    fn job(task_name: &str, actor_json: Value) -> Job {
+        Job::new(
+            task_name,
+            actor_json,
+            serde_json::json!({}),
+            0,
+            "default",
+            0,
+            None,
+        )
+    }
+
+    fn user_actor() -> Value {
+        serde_json::json!({"User": {"user_id": "u1"}})
+    }
+
+    #[test]
+    fn dispatch_guard_allows_builds_context() {
+        let guard = StubGuard::arc(true);
+        let factory = ValenceExecutionContextFactory::new(mem_factory_external())
+            .with_dispatch_guard(guard.clone());
+        let ctx = factory
+            .build_for_job(&job("send_report", user_actor()))
+            .expect("allowed");
+        assert!(guard.called.load(Ordering::SeqCst));
+        assert_eq!(ctx.actor_json(), &user_actor());
+        let _ = valence_from_context(ctx.as_ref()).expect("staged");
+    }
+
+    #[test]
+    fn dispatch_guard_refuses_with_run_and_task_type() {
+        let factory = ValenceExecutionContextFactory::new(mem_factory_external())
+            .with_dispatch_guard(StubGuard::arc(false));
+        match factory.build_for_job(&job("send_report", user_actor())) {
+            Ok(_) => panic!("guard should refuse"),
+            Err(BosonError::Refused { action, resource }) => {
+                assert_eq!(action, "Run");
+                assert_eq!(resource, "send_report");
+            }
+            Err(other) => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_guard_skips_system_actor() {
+        let guard = StubGuard::arc(false);
+        let factory = ValenceExecutionContextFactory::new(mem_factory_internal())
+            .with_dispatch_guard(guard.clone());
+        let actor = serde_json::json!({"System": {"operation": "nightly"}});
+        let ctx = factory
+            .build_for_job(&job("send_report", actor))
+            .expect("System is not checked");
+        assert!(!guard.called.load(Ordering::SeqCst));
+        let _ = valence_from_context(ctx.as_ref()).expect("staged");
+    }
+
+    #[test]
+    fn build_for_job_without_guard_builds_context() {
+        let factory = ValenceExecutionContextFactory::new(mem_factory_external());
+        let ctx = factory
+            .build_for_job(&job("send_report", user_actor()))
+            .expect("no guard");
+        let _ = valence_from_context(ctx.as_ref()).expect("staged");
+    }
+
+    #[test]
+    fn dispatch_guard_error_passes_through() {
+        let factory = ValenceExecutionContextFactory::new(mem_factory_external())
+            .with_dispatch_guard(Arc::new(ErrGuard));
+        match factory.build_for_job(&job("send_report", user_actor())) {
+            Ok(_) => panic!("guard error should fail the build"),
+            Err(BosonError::Internal { message, .. }) => {
+                assert!(message.contains("permission store down"));
+            }
+            Err(other) => panic!("expected Internal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_for_job_maps_factory_failure_to_internal() {
+        let factory = ValenceExecutionContextFactory::new(Arc::new(FailValenceFactory))
+            .with_dispatch_guard(StubGuard::arc(true));
+        match factory.build_for_job(&job("send_report", user_actor())) {
+            Ok(_) => panic!("build should fail"),
+            Err(BosonError::Internal { message, .. }) => {
+                assert!(message.contains("execution context build failed"));
+            }
+            Err(other) => panic!("expected Internal, got {other:?}"),
         }
     }
 

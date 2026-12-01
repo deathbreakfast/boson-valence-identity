@@ -100,3 +100,34 @@ fn failing_inner_factory_rejects_context_build() {
         }
     }
 }
+
+struct DenyAll;
+
+impl boson_valence_identity::DispatchGuard for DenyAll {
+    fn may_run(&self, _valence: &valence::Valence, _task_type: &str) -> Result<bool, BosonError> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn build_for_job_refuses_when_guard_denies_run() {
+    let factory = ValenceExecutionContextFactory::new(mem_factory_external())
+        .with_dispatch_guard(Arc::new(DenyAll));
+    let job = boson_core::Job::new(
+        "send_report",
+        json!({"User": {"user_id": "u1"}}),
+        json!({}),
+        0,
+        "default",
+        0,
+        None,
+    );
+    match factory.build_for_job(&job) {
+        Ok(_) => panic!("guard should refuse"),
+        Err(BosonError::Refused { action, resource }) => {
+            assert_eq!(action, "Run");
+            assert_eq!(resource, "send_report");
+        }
+        Err(other) => panic!("expected Refused, got {other:?}"),
+    }
+}
